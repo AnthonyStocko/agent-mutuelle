@@ -1,0 +1,4 @@
+# Pour lancer les tests ici (agent développeur). Les dépendances du paquet sont déclarées dans pyproject.toml :
+# garder les deux listes identiques.
+pdfminer.six>=20251230
+cryptography>=42

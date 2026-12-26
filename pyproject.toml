@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-mutuelle"
+version = "0.1.0"
+description = "Agent mutuelle : suivi des remboursements santé (décomptes WTW en PDF, lus et chiffrés en local)"
+requires-python = ">=3.9"
+# La bibliothèque standard ne lit pas les PDF et ne chiffre pas (cryptography est déjà dans l'agent chef).
+dependencies = [
+    "pdfminer.six>=20251230",   # texte des décomptes, en local, avec la position exacte de chaque caractère
+    "cryptography>=42",         # AES-256-GCM : décomptes et données chiffrés sur le disque
+]
+
+[tool.setuptools]
+packages = ["agent_mutuelle"]
