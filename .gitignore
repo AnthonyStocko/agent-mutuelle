@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/
+*.egg-info/
+# Données de santé : jamais dans le dépôt
+donnees/
+*.pdf
+*.enc
