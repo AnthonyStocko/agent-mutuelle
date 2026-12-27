@@ -7,7 +7,13 @@ Réponse attendue :
     [{"ref": "v0", "statut": "trouve"}, {"ref": "d0", "statut": "montant_different", "centimes": 2600}]
 Statuts : trouve, absent, montant_different, et non_verifie quand les comptes lus ne couvrent pas cette date. Sans
 réponse exploitable, le statut est « non_verifie » : jamais « absent » par défaut.
+
+Second branchement, facultatif : `configurer(depenses_sante=...)`. Appelé avec deux dates (« AAAA-MM-JJ », début et fin),
+il renvoie les dépenses de santé vues sur les comptes, sans libellé : [{"date": "2026-11-03", "centimes": 2500}], ou None
+si les comptes n'ont pas été lus jusqu'à la fin.
 """
+import datetime as dt
+
 from agent_mutuelle import config
 
 STATUTS = ("trouve", "absent", "montant_different", "non_verifie")
@@ -29,23 +35,48 @@ def _demander(demandes):
     return sortie
 
 
+def depenses_sante(debut, fin):
+    """[{"date", "centimes"}] des dépenses de santé vues sur les comptes, ou None si l'agent comptable n'a pas répondu."""
+    fonction = config.branchement("depenses_sante")
+    if not fonction:
+        return None
+    try:
+        reponses = fonction(debut, fin)
+    except Exception:       # son message pourrait citer une opération : il n'est pas repris
+        return None
+    if not isinstance(reponses, list):
+        return None
+    sortie = []
+    for r in reponses:
+        try:
+            jour = dt.date.fromisoformat(r["date"]).isoformat()
+            centimes = r["centimes"]
+        except (TypeError, KeyError, ValueError):
+            return None         # une réponse mal formée ne dit rien de sûr
+        if type(centimes) is int and centimes and debut <= jour <= fin:
+            sortie.append({"date": jour, "centimes": abs(centimes)})
+    return sortie
+
+
 def rapprocher(actes, virements):
     """Ajoute « compte » (statut) et « compte_montant » à chaque virement et à chaque dépense à chercher.
 
-    Une dépense en tiers payant n'est pas cherchée : elle n'a pas été avancée. Plusieurs actes du même jour ont pu être
-    payés en une fois : leur somme est cherchée aussi."""
+    Une dépense en tiers payant n'est pas cherchée : elle n'a pas été avancée. « avance » remplace la dépense quand seule
+    une partie a été payée (part Sécu en tiers payant). Plusieurs actes du même jour ont pu être payés en une fois : leur
+    somme est cherchée aussi."""
     demandes, jours = [], {}
     for i, v in enumerate(virements):
         if v["montant"] > 0:                # une reprise (montant négatif) n'est pas un crédit à chercher
             demandes.append({"ref": f"v{i}", "sens": "credit", "date": v["date"], "centimes": v["montant"]})
+    payes = [a.get("avance", a["depense"]) or 0 for a in actes]
     for i, a in enumerate(actes):
-        if not a["tiers_payant"] and a["date"] and (a["depense"] or 0) > 0:
-            demandes.append({"ref": f"d{i}", "sens": "debit", "date": a["date"], "centimes": a["depense"]})
+        if not a["tiers_payant"] and a["date"] and payes[i] > 0:
+            demandes.append({"ref": f"d{i}", "sens": "debit", "date": a["date"], "centimes": payes[i]})
             jours.setdefault(a["date"], []).append(i)
     groupes = [(jour, rangs) for jour, rangs in jours.items() if len(rangs) > 1]
     for g, (jour, rangs) in enumerate(groupes):
         demandes.append({"ref": f"g{g}", "sens": "debit", "date": jour,
-                         "centimes": sum(actes[i]["depense"] for i in rangs)})
+                         "centimes": sum(payes[i] for i in rangs)})
     reponses = _demander(demandes)
     inconnu = ("non_verifie", None)
     for i, v in enumerate(virements):

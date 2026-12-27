@@ -1,4 +1,4 @@
-"""Agent mutuelle : suivi des remboursements santé à partir des décomptes WTW en PDF.
+"""Agent mutuelle : suivi des remboursements santé à partir des décomptes WTW et des relevés mensuels Ameli en PDF.
 
 Bibliothèque appelée par l'agent chef dans son propre processus (pas de serveur). Chaque fonction renvoie un
 dictionnaire avec une clé « resume », texte prêt à afficher. Il n'en sort que des dates, des montants, des statuts et des
@@ -13,22 +13,25 @@ message prêt à afficher.
         enregistrer=lambda nom, valeur: configuration.ecrire("mutuelle", nom, valeur),  # clé créée au premier besoin
         analyser=llm.ask_json,                                   # facultatif : ne reçoit qu'un texte masqué
         rapprocher=agent_comptable.rechercher_mouvements,        # facultatif : dates et montants seulement
+        depenses_sante=agent_comptable.depenses_sante,           # facultatif : pour trouver ce qu'Ameli ne connaît pas
     )
 
     # Rappel du 5 du mois et relances, une fois par jour :
     r = agent_mutuelle.rappel()                                  # lecture seule
-    if r["a_envoyer"]:
+    if r["a_envoyer"]:                                           # r["texte"] ne demande que ce qui manque encore
         notifications.envoyer(r["titre"], r["texte"])
         agent_mutuelle.noter_rappel()
 
-    # Dépôt d'un ou plusieurs PDF (octets), sans copie chez l'agent chef :
+    # Dépôt d'un ou plusieurs PDF (octets), sans copie chez l'agent chef ; WTW ou Ameli : le type est reconnu
     demande = agent_mutuelle.preparer_depot([pdf_1, pdf_2])      # AUCUN effet : à montrer
     print(demande["resume"])
     if demande["a_confirmer"]:                                   # puis attendre un « oui »
         print(agent_mutuelle.deposer(demande["depot"])["resume"])
 
     b = agent_mutuelle.bilan("2026-12")                          # sans mois : la campagne en cours (du 5 au 4)
-    print(b["resume"])                                           # dépensé, remboursé, reste, anomalies, à faire
+    print(b["resume"])                                           # « Tout est OK » ou « X points à vérifier », puis le détail
+    for p in b["points"]:                                        # statut, date, montant, organisme et message à relire :
+        print(p["statut"], p["organisme"], p["message"])         # rien n'est envoyé d'ici
     notifications.envoyer("Agent mutuelle", b["notification"])   # sans montant ni donnée de santé
 
     print(agent_mutuelle.etat()["resume"])                       # décomptes reçus, avec leur identifiant

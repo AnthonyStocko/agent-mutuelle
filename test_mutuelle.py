@@ -501,7 +501,7 @@ class RappelTest(Base):
     def passer(self, jour):
         r = agent_mutuelle.rappel(jour)
         if r["a_envoyer"]:
-            self.assertEqual(r["texte"], "Dépose ton décompte WTW")
+            self.assertTrue(r["texte"].startswith("Dépose ton "), r["texte"])
             agent_mutuelle.noter_rappel(jour)
         return r["a_envoyer"]
 
@@ -513,7 +513,8 @@ class RappelTest(Base):
     def test_arret_des_reception_et_pas_de_doublon(self):
         self.assertTrue(self.passer("2026-12-05"))
         self.assertFalse(self.passer("2026-12-05"))
-        self.deposer(decompte())
+        # les deux documents du mois : tant qu'il en manque un, la relance continue (voir test_ameli.py)
+        self.deposer(decompte(), fabriquer_pdf([["L'Assurance Maladie", "Relevé mensuel - novembre 2026", "Aucun paiement"]]))
         self.assertFalse(self.passer("2026-12-08"))
         self.assertTrue(self.passer("2027-01-05"))
 

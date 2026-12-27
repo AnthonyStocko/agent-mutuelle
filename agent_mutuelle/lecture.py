@@ -10,6 +10,7 @@ Acte : {"date", "beneficiaire", "type", "depense", "secu", "mutuelle", "autre", 
 """
 import re
 import unicodedata
+from collections import namedtuple
 
 from agent_mutuelle.montants import date_fr, dates, euros, montants
 
@@ -60,9 +61,21 @@ def _ecart(a, b):
     return max(a[0], b[0]) - min(a[1], b[1])
 
 
+def _juste(ligne):
+    """La ligne complète s'additionne-t-elle ? (Vrai si le PDF n'a pas de colonne « reste » pour le vérifier.)"""
+    v = {n: m[0] for n, m in ligne.items()}
+    return "reste" not in v or v["depense"] == sum(v.get(n, 0) for n in PARTS) + v["reste"]
+
+
+# Ce qui distingue un tableau d'un autre : intitulés, colonnes sans lesquelles il n'est pas reconnu, colonnes de montants
+# et contrôle d'une ligne complète. Le relevé Ameli a le sien (ameli.py).
+Tableau = namedtuple("Tableau", "colonnes requises numeriques juste")
+WTW = Tableau(COLONNES, frozenset({"depense", "secu", "mutuelle"}), NUMERIQUES, _juste)
+
+
 # ---------- en-tête ----------
-def _type_colonne(intitule):
-    return next((nom for nom, motif in COLONNES if motif.search(intitule)), None)
+def _type_colonne(intitule, colonnes=COLONNES):
+    return next((nom for nom, motif in colonnes if motif.search(intitule)), None)
 
 
 def _sans_valeur(ligne):
@@ -70,7 +83,7 @@ def _sans_valeur(ligne):
     return not (montants(ligne) or dates(ligne) or BENEFICIAIRE.match(normaliser(ligne)))
 
 
-def _colonnes(bloc):
+def _colonnes(bloc, tableau):
     """Colonnes [(nom, début, fin)] d'un en-tête de une à trois lignes, ou None si ce n'en est pas un."""
     rangees = [cellules(normaliser(ligne)) for ligne in bloc]
     principale = max(rangees, key=len)
@@ -87,16 +100,16 @@ def _colonnes(bloc):
                 c[0].append(texte)
                 if len(touchees) == 1:
                     c[1], c[2] = min(c[1], debut), max(c[2], fin)
-    trouvees = sorted(((_type_colonne(" ".join(t)), d, f) for t, d, f in cols), key=lambda c: c[1])
+    trouvees = sorted(((_type_colonne(" ".join(t), tableau.colonnes), d, f) for t, d, f in cols), key=lambda c: c[1])
     noms = [n for n, _, _ in trouvees if n]
-    if not {"depense", "secu", "mutuelle"} <= set(noms):
+    if not tableau.requises <= set(noms):
         return None                 # une part manque : intitulé mal lu, les montants seraient mal attribués
-    if any(noms.count(n) > 1 for n in NUMERIQUES):
+    if any(noms.count(n) > 1 for n in tableau.numeriques):
         return None                 # deux colonnes de même sens : ambigu, donc non reconnu
     return [c for c in trouvees if c[0]]
 
 
-def _en_tete(lignes, i):
+def en_tete(lignes, i, tableau=WTW):
     """(colonnes, ligne qui suit) du meilleur en-tête trouvé dans les lignes sans valeur qui commencent à la ligne i :
     celui qui donne le plus de colonnes, puis le plus court (un titre placé au-dessus n'en fait pas partie)."""
     fin = i
@@ -105,7 +118,7 @@ def _en_tete(lignes, i):
     essais = []
     for debut in range(i, fin):
         for taille in range(1, min(3, fin - debut) + 1):
-            cols = _colonnes(lignes[debut:debut + taille])
+            cols = _colonnes(lignes[debut:debut + taille], tableau)
             if cols:
                 essais.append((len(cols), -taille, debut, cols))
     if not essais:
@@ -123,12 +136,6 @@ def _colonnes_servies(noms, rangees):
     if "taux" in noms and plus == len(noms) and not any(r[3] for r in rangees):
         return noms                                    # taux écrit « 70,00 », sans « % »
     return sans_taux if plus <= len(sans_taux) else None
-
-
-def _juste(ligne):
-    """La ligne complète s'additionne-t-elle ? (Vrai si le PDF n'a pas de colonne « reste » pour le vérifier.)"""
-    v = {n: m[0] for n, m in ligne.items()}
-    return "reste" not in v or v["depense"] == sum(v.get(n, 0) for n in PARTS) + v["reste"]
 
 
 def _repartir(trouves, noms, reperes):
@@ -152,18 +159,18 @@ def _repartir(trouves, noms, reperes):
     return {}
 
 
-def _sous_leurs_intitules(trouves, noms, cols):
+def _sous_leurs_intitules(trouves, noms, cols, numeriques):
     """Chaque montant est-il plus près de son intitulé que de tout autre ?"""
-    places = {n: (d, f) for n, d, f in cols if n in NUMERIQUES}
+    places = {n: (d, f) for n, d, f in cols if n in numeriques}
     return all(min(places, key=lambda n: abs((debut + fin) - sum(places[n]))) == nom
                for nom, (_, debut, fin) in zip(noms, trouves))
 
 
-def _repartir_tableaux(en_suspens):
+def repartir_tableaux(en_suspens, tableau=WTW):
     """Montants par colonne de chaque ligne en suspens (cible, montants, colonnes, avec « % », infos ou None pour un
     total), tableau par tableau."""
     def noms_de(ligne):
-        return tuple(c[0] for c in ligne[2] if c[0] in NUMERIQUES)
+        return tuple(c[0] for c in ligne[2] if c[0] in tableau.numeriques)
 
     tableaux = {}
     for ligne in en_suspens:
@@ -179,21 +186,21 @@ def _repartir_tableaux(en_suspens):
                 repere = dict(zip(sommes, trouves))    # total sans la base ni le taux, vérifié par le calcul
             else:
                 continue
-            if _juste(repere):
+            if tableau.juste(repere):
                 reperes[noms].append(repere)
     sortie = []
     for ligne in en_suspens:
         noms, trouves = noms_de(ligne), ligne[1]
         cols = servies[noms]
         if not cols or ("reste" not in noms and len(trouves) == len(cols)
-                        and not _sous_leurs_intitules(trouves, cols, ligne[2])):
+                        and not _sous_leurs_intitules(trouves, cols, ligne[2], tableau.numeriques)):
             sortie.append({})       # sans « reste à charge », le calcul ne détecterait pas un décalage
         else:
             sortie.append(_repartir(trouves, cols, reperes[noms]))
     return sortie
 
 
-def _textes(ligne, cols):
+def textes(ligne, cols):
     """{colonne de texte: contenu} une fois retirés dates, montants et pourcentages."""
     reste = list(ligne)
     for _, debut, fin in montants(ligne) + dates(ligne):
@@ -210,12 +217,12 @@ def _textes(ligne, cols):
     return sortie
 
 
-def _tiers_payant(ligne, textes):
-    case = normaliser(textes.get("tiers_payant", "")).strip()
+def est_tiers_payant(ligne, cases):
+    case = normaliser(cases.get("tiers_payant", "")).strip()
     if case in ("non", "n"):
         return False
     # Un autre texte de la case vient d'une colonne voisine : il ne dit rien du tiers payant
-    return bool(case in ("oui", "o", "x") or TIERS.search(normaliser(textes.get("destinataire", "")))
+    return bool(case in ("oui", "o", "x") or TIERS.search(normaliser(cases.get("destinataire", "")))
                 or MENTION_TIERS.search(normaliser(ligne)))
 
 
@@ -265,7 +272,7 @@ def lire(lignes):
     cols, beneficiaire, i, a_moitie = None, "", 0, None
     en_suspens = []                     # lignes de tableau, réparties par colonne une fois tout le PDF lu
     while i < len(lignes):
-        nouvelles, suite = _en_tete(lignes, i)
+        nouvelles, suite = en_tete(lignes, i)
         if nouvelles:
             cols, i = nouvelles, suite
             continue
@@ -316,13 +323,13 @@ def lire(lignes):
                 par_colonne.setdefault(nom, jour)
         else:
             par_colonne = {"date": jours[0][0]} if jours else {}
-        textes = _textes(ligne, cols)
+        cases = textes(ligne, cols)
         actes.append({})
         en_suspens.append((actes[-1], trouves, cols, "%" in ligne, {
-            "date": par_colonne.get("date"), "type_acte": textes.get("acte", ""),
-            "beneficiaire": textes.get("beneficiaire", "") or beneficiaire,
-            "tiers_payant": _tiers_payant(ligne, textes), "vire_le": par_colonne.get("date_virement")}))
-    for (cible, _, cols, _, infos), valeurs in zip(en_suspens, _repartir_tableaux(en_suspens)):
+            "date": par_colonne.get("date"), "type_acte": cases.get("acte", ""),
+            "beneficiaire": cases.get("beneficiaire", "") or beneficiaire,
+            "tiers_payant": est_tiers_payant(ligne, cases), "vire_le": par_colonne.get("date_virement")}))
+    for (cible, _, cols, _, infos), valeurs in zip(en_suspens, repartir_tableaux(en_suspens)):
         if infos is None:
             cible["valeurs"] = {n: v for n, v in valeurs.items() if n in TOTALISEES}
         else:

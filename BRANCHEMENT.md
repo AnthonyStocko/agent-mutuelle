@@ -1,17 +1,29 @@
 # Branchement de l'agent mutuelle
 
-Ce dépôt ne contient que la bibliothèque. Pour qu'elle serve depuis le téléphone, trois autres dépôts sont à compléter.
-Le code ci-dessous a été essayé sur des copies d'agent-manager et d'agent-comptable (décembre 2026).
+Ce dépôt ne contient que la bibliothèque. État au 27 décembre 2026 :
 
-## 1. agent-comptable : chercher un mouvement
+| Dépôt | Déjà fait | Reste à faire |
+|---|---|---|
+| agent-manager | dépôt, bilan, suppression, diagnostic et rappel, dans la discussion | § 2 : nouvelle version, nom des relevés Ameli masqué, deux tests, `depenses_sante` |
+| agent-comptable | rien | § 1 : `rechercher_mouvements` et `depenses_sante` |
+| serveur-agents | rien à changer | rien : ni variable, ni port, ni réveil nouveau |
 
-L'agent comptable n'a pas encore de fonction pour dire si un montant est passé sur les comptes. Ajouter à la fin de
+**Ordre conseillé** : § 1, puis § 2. Le § 2 seul fonctionne déjà : sans l'agent comptable, le bilan croise Ameli et WTW, mais
+les actes payés des deux côtés sont « NON VÉRIFIÉ », et ni « VIREMENT MANQUANT » ni les dépenses en banque absentes d'Ameli
+ne peuvent être signalés.
+
+Le code ci-dessous a été essayé sur des copies d'agent-manager (f59f075) et d'agent-comptable (e205dbd).
+
+## 1. agent-comptable : chercher un mouvement et lister les dépenses de santé
+
+L'agent comptable n'a encore aucune fonction pour cela : `budget` ne donne que des totaux par mois. Ajouter à la fin de
 `agent_comptable/suivi.py` :
 
 ```python
 # ---------- recherche de mouvements, pour l'agent mutuelle ----------
 FENETRES = {"credit": (1, 10), "debit": (2, 10)}      # jours acceptés avant et après la date demandée
-ORGANISMES_SANTE = ("WTW", "GRAS SAVOYE", "WILLIS TOWERS")
+ORGANISMES_SANTE = ("WTW", "GRAS SAVOYE", "WILLIS TOWERS", "CPAM", "C.P.A.M", "ASSURANCE MALADIE", "CAISSE PRIMAIRE")
+COTISATIONS_SANTE = ("MUTUELLE", "COTIS", *ORGANISMES_SANTE)      # payées à un organisme : ce ne sont pas des soins
 
 
 def rechercher_mouvements(demandes):
@@ -22,184 +34,145 @@ def rechercher_mouvements(demandes):
     with base.connexion() as con:
         ops = [dict(r) for r in con.execute(
             "SELECT id, date, centimes, libelle, categorie FROM operations WHERE devise = 'EUR' ORDER BY date")]
-    premiere, pris, reponses = ops[0]["date"] if ops else "", set(), []
-    for d in list(demandes)[:500]:
+    demandes, premiere, pris, reponses = list(demandes)[:500], ops[0]["date"] if ops else "", set(), {}
+
+    def proches(d):
         avant, apres = FENETRES[d["sens"]]
         jour, signe = dt.date.fromisoformat(d["date"]), 1 if d["sens"] == "credit" else -1
         debut, fin = (jour - dt.timedelta(days=avant)).isoformat(), (jour + dt.timedelta(days=apres)).isoformat()
-        proches = [o for o in ops if debut <= o["date"] <= fin and o["centimes"] * signe > 0 and o["id"] not in pris]
-        exactes = [o for o in proches if o["centimes"] * signe == d["centimes"]]
-        if exactes:
-            pris.add(exactes[0]["id"])      # une opération ne justifie qu'une demande
-            reponses.append({"ref": d["ref"], "statut": "trouve"})
+        return debut, fin, signe, [o for o in ops if debut <= o["date"] <= fin and o["centimes"] * signe > 0
+                                   and o["id"] not in pris]
+
+    # Montants exacts d'abord : le virement de la CPAM ne doit pas passer pour celui de WTW, d'un autre montant
+    for d in demandes:
+        _, _, signe, candidates = proches(d)
+        exacte = next((o for o in candidates if o["centimes"] * signe == d["centimes"]), None)
+        if exacte:
+            pris.add(exacte["id"])          # une opération ne justifie qu'une demande
+            reponses[d["ref"]] = {"ref": d["ref"], "statut": "trouve"}
+    for d in demandes:
+        if d["ref"] in reponses:
             continue
+        debut, fin, signe, candidates = proches(d)
+        sante = [o for o in candidates if (o["categorie"] == "sante" if signe < 0 else
+                                           any(n in o["libelle"].upper() for n in ORGANISMES_SANTE))]
         if not premiere or debut < premiere or fin > lu_le:
-            reponses.append({"ref": d["ref"], "statut": "non_verifie"})
-            continue
-        sante = [o for o in proches if (o["categorie"] == "sante" if signe < 0 else
-                                        any(n in o["libelle"].upper() for n in ORGANISMES_SANTE))]
-        if len(sante) == 1:
-            reponses.append({"ref": d["ref"], "statut": "montant_different", "centimes": abs(sante[0]["centimes"])})
+            reponses[d["ref"]] = {"ref": d["ref"], "statut": "non_verifie"}
+        elif len(sante) == 1:
+            reponses[d["ref"]] = {"ref": d["ref"], "statut": "montant_different", "centimes": abs(sante[0]["centimes"])}
         else:
-            reponses.append({"ref": d["ref"], "statut": "absent"})
-    return reponses
+            reponses[d["ref"]] = {"ref": d["ref"], "statut": "absent"}
+    return [reponses[d["ref"]] for d in demandes]
+
+
+def depenses_sante(debut, fin):
+    """Dépenses de santé des comptes entre deux dates (« AAAA-MM-JJ ») : [{"date", "centimes"}], sans libellé ni compte ;
+    None si les comptes n'ont pas été lus jusqu'à la fin. Les cotisations de mutuelle, rangées elles aussi dans « sante »,
+    sont écartées. Aucun appel à la banque."""
+    if base.lire_meta("derniere_synchro")[:10] < fin:
+        return None
+    with base.connexion() as con:
+        ops = con.execute("SELECT date, centimes, libelle FROM operations WHERE devise = 'EUR' AND categorie = 'sante' "
+                          "AND centimes < 0 AND date BETWEEN ? AND ? ORDER BY date", (debut, fin)).fetchall()
+    return [{"date": o["date"], "centimes": -o["centimes"]} for o in ops
+            if not any(n in o["libelle"].upper() for n in COTISATIONS_SANTE)]
 ```
 
-Dans `agent_comptable/__init__.py`, ajouter `rechercher_mouvements` à l'import de `agent_comptable.suivi` et à
-`__all__`. Le `CLAUDE.md` d'agent-comptable (règle 3 : seuls des agrégats sortent ; règle 9 : liste des fonctions) doit
-autoriser cette fonction : il est protégé, c'est à Anthony de le modifier.
+Dans `agent_comptable/__init__.py`, ajouter `depenses_sante` et `rechercher_mouvements` à l'import de
+`agent_comptable.suivi` et à `__all__`.
 
-## 2. agent-manager : dépôt, bilan, rappels
+Dans son `README.md`, sous la ligne `agent_comptable.alertes()`, ajouter ces deux lignes. Sans elles, son test
+`test_claude_md_et_readme` échoue et la modification est rejetée :
 
-**`requirements.txt`** (remplacer le commit par le dernier de la branche main ; mettre aussi à jour celui d'agent-comptable) :
-
-    agent-mutuelle @ git+https://github.com/AnthonyStocko/agent-mutuelle.git@<commit>
-
-**`configuration.py`**, dans `AGENTS` :
-
-```python
-    "mutuelle": {"nom": "Agent mutuelle", "url_env": "", "mode": "bibliotheque", "jeton": False,
-                 "rechargement": "appel", "paquet": "agent_mutuelle"},
+```text
+agent_comptable.rechercher_mouvements(demandes)   # agent mutuelle : [{"ref", "statut"}], sans libellé
+agent_comptable.depenses_sante(debut, fin)        # agent mutuelle : [{"date", "centimes"}], sans libellé, ou None
 ```
 
-**`chef.py`**, `import agent_mutuelle as mutuelle` et `import notifications` en tête, puis :
+**Incompatibilité à trancher par Anthony** : le `CLAUDE.md` d'agent-comptable interdit de sortir une opération (règle 3) et fixe
+la liste des fonctions (règle 9). `depenses_sante` donne la date et le montant de dépenses, sans rien d'autre. Ce fichier est
+protégé. Texte proposé, à ajouter à la fin de la règle 3 :
+
+> Exception, pour le seul agent mutuelle : `rechercher_mouvements` (un mouvement est-il passé ?) et `depenses_sante` (date et
+> montant des dépenses de santé). Jamais un libellé, un compte ni un IBAN, et jamais vers un modèle.
+
+et à la règle 9 : `rechercher_mouvements`, `depenses_sante`.
+
+Limites côté comptes : seules les dépenses classées « sante » sont vues, et l'historique lu à la première connexion est de
+90 jours.
+
+## 2. agent-manager : passer à la nouvelle version
+
+Tout le reste du branchement est déjà en place et reste compatible : mêmes fonctions, mêmes clés, clés ajoutées seulement.
+
+**`requirements.txt`** : remplacer le commit d'agent-mutuelle par le dernier de sa branche `main`, et celui d'agent-comptable
+après le § 1. **Tant que ce n'est pas fait, la version en service reste l'ancienne.**
+
+**`chef.py`**, à changer en même temps que le commit :
+
+- le nom d'un relevé Ameli doit être masqué comme celui d'un décompte. Sans cela, il partirait au modèle et resterait dans la
+  discussion (`(?!or)` évite « améliore mon CV ») :
 
 ```python
-# ---------- agent mutuelle : remboursements santé (décomptes WTW) ----------
-# Page /mutuelle seulement : ni le PDF, ni son nom, ni le bilan ne passent par la discussion, le modèle ou la mémoire.
-def _enregistrer_mutuelle(nom, valeur):
-    if nom != "MUTUELLE_CLE":
-        raise configuration.ErreurConfiguration("Seule sa clé de chiffrement peut être enregistrée par l'agent mutuelle.")
-    configuration.ecrire("mutuelle", nom, valeur)
+_DECOMPTE = re.compile(r"mutuelle|wtw|decompte|ameli(?!or)|cpam|releve|rembours|assurance maladie")
+```
 
+- dans `configurer_mutuelle`, remplacer l'appel à `mutuelle.configurer` :
 
-def _analyser_mutuelle(consigne):
-    """Texte déjà masqué par l'agent mutuelle (dates, montants, intitulés de colonnes)."""
-    with llm.suivi("mutuelle"):
-        return llm.ask_json(consigne)
+```python
+    mutuelle.configurer(valeurs, enregistrer=_enregistrer_mutuelle, analyser=_analyser_mutuelle,
+                        rapprocher=_rapprocher_mutuelle if hasattr(comptable, "rechercher_mouvements") else None,
+                        depenses_sante=_depenses_sante_mutuelle if hasattr(comptable, "depenses_sante") else None)
+```
 
+- et, au-dessus de `configurer_mutuelle` :
 
-def _rapprocher_mutuelle(demandes):
+```python
+def _depenses_sante_mutuelle(debut, fin):
+    """Dépenses de santé vues sur les comptes, pour trouver celles qu'Ameli ne connaît pas : dates et montants seulement."""
     configurer_comptable()
-    return comptable.rechercher_mouvements(demandes)
-
-
-def mutuelle_action(action, corps=None):
-    """Dépôt, bilan et état. Le PDF n'est gardé ni ici ni dans un journal ; une erreur inattendue ne dit que son type."""
-    corps = corps or {}
-    try:
-        if not configuration.active():
-            raise mutuelle.ErreurMutuelle("Le coffre de configuration est fermé : l'agent mutuelle ne peut pas chiffrer.")
-        mutuelle.configurer(configuration.valeurs("mutuelle"), enregistrer=_enregistrer_mutuelle,
-                            analyser=_analyser_mutuelle, rapprocher=_rapprocher_mutuelle)
-        if action == "preparer":
-            return mutuelle.preparer_depot([files.decode(f) or {} for f in corps.get("fichiers") or []], corps.get("mois"))
-        if action == "deposer":
-            fait = mutuelle.deposer(corps.get("depot"))
-            if fait["enregistres"]:
-                try:
-                    notifications.envoyer("Agent mutuelle", mutuelle.bilan(fait["mois"])["notification"], url="/mutuelle")
-                except Exception as e:      # le dépôt est fait : une notification ratée ne doit pas dire le contraire
-                    print(f"Agent mutuelle : bilan non notifié ({type(e).__name__})", flush=True)
-            return fait
-        if action == "rappel":
-            r = mutuelle.rappel()
-            if r["a_envoyer"] and notifications.envoyer(r["titre"], r["texte"], url="/mutuelle"):
-                mutuelle.noter_rappel()
-            return {"ok": True}
-        return mutuelle.bilan(corps.get("mois")) if action == "bilan" else mutuelle.etat()
-    except (mutuelle.ErreurMutuelle, files.ImportError_, configuration.ErreurConfiguration) as e:
-        raise ValueError(str(e)) from None
-    except Exception as e:
-        print(f"Agent mutuelle : erreur inattendue ({type(e).__name__})", flush=True)
-        raise ValueError("L'agent mutuelle a rencontré une erreur inattendue : réessaie plus tard.") from None
-
-
-def mutuelle_rappel():
-    """Une fois par passage du cron ; une panne ne bloque pas la surveillance."""
-    try:
-        mutuelle_action("rappel")
-    except ValueError as e:
-        print(f"Agent mutuelle : rappel non envoyé ({e})", flush=True)
+    return comptable.depenses_sante(debut, fin)
 ```
 
-**`app.py`** :
+- consigne `"mutuelle_deposer"` : « la pièce jointe est un décompte de remboursements santé en PDF (mutuelle, WTW) **ou un
+  relevé mensuel Ameli (Assurance Maladie, CPAM)** qu'elle dépose ou veut faire analyser. » ;
+- consigne `"mutuelle_consulter"` : ajouter « ou ce qu'il faut réclamer à WTW ou à la CPAM » ;
+- réponse à une pièce jointe sans message : « le déposer comme décompte de mutuelle **ou relevé Ameli** (PDF) ».
 
-- dans `api_get`, avant la dernière ligne :
+**`consignes.py`** : dans l'expression de la famille `"mutuelle"`, ajouter `ameli(?!or)|cpam|assurance maladie|` ; dans
+`"mutuelle_deposer"`, ajouter « ou un relevé mensuel Ameli ».
+
+**`test_agent_mutuelle.py`** : deux tests de `RappelTest` fixent l'ancien rappel et échoueront avec la nouvelle version.
+
+- `test_le_5_puis_trois_relances_au_plus`, texte attendu :
 
 ```python
-    if path in ("/api/mutuelle/bilan", "/api/mutuelle/etat"):
-        return chef.mutuelle_action(path.rsplit("/", 1)[1], {"mois": (query.get("mois") or [""])[0]})
+        self.assertEqual(set(self.envois), {("mutuelle", "Agent mutuelle", "Dépose ton décompte WTW et ton relevé mensuel "
+                                             "Ameli (site ameli : Mes paiements > Mes relevés mensuels)")})
 ```
 
-- dans `api_post`, au début :
+- `test_arret_des_reception` : le décompte WTW seul n'arrête plus les relances, elles continuent pour le relevé Ameli.
+  Remplacer sa dernière ligne :
 
 ```python
-    if path in ("/api/mutuelle/preparer", "/api/mutuelle/deposer"):   # page /mutuelle : ton second appui vaut confirmation
-        return chef.mutuelle_action(path.rsplit("/", 1)[1], body)
+        self.assertTrue(self.le("2027-02-08"))         # le relevé Ameli manque encore
+        self.assertTrue(self.envois[-1][2].startswith("Dépose ton relevé mensuel Ameli"))
+        releve = fabriquer_pdf(["L'Assurance Maladie", "Relevé mensuel - janvier 2027", "Aucun paiement"])
+        with mock.patch.object(chef, "_mois_mutuelle", lambda mois: "2027-02"):
+            self.dire("Voici mon relevé Ameli", releve, action="mutuelle_deposer")
+            self.dire("oui")
+        self.assertFalse(self.le("2027-02-11"))
 ```
 
-- dans `_machine`, route `/cron/actions`, à côté de `sites.tick_en_fond()` (premier passage à 8 h 17) :
+**Documentation** : `README.md` (section « Agent mutuelle »), `ARCHITECTURE.md` et `DECISIONS.md` parlent encore du seul
+décompte WTW.
 
-```python
-                chef.mutuelle_rappel()   # « Dépose ton décompte WTW » : le 5, puis 3 relances au plus
-```
+Rien d'autre à prévoir : les deux PDF se déposent l'un après l'autre (un par message), et les messages pour WTW ou la CPAM
+arrivent dans le texte du bilan, à copier. **Aucun envoi n'est branché, à dessein.**
 
-- dans `do_GET`, compléter la table des pages : `"/mutuelle": "mutuelle.html"`.
+## 3. agent-dev
 
-**`static/mutuelle.html`** (page pour le téléphone) :
-
-```html
-<!doctype html>
-<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mutuelle</title>
-<style>
-body{font-family:system-ui,sans-serif;max-width:560px;margin:24px auto;padding:0 16px;line-height:1.5}
-button,input,label.pdf{font:inherit;display:block;width:100%;box-sizing:border-box;padding:14px;margin:10px 0;border-radius:10px;border:1px solid #888}
-button{background:#4f5bd5;color:#fff;border:0}button:disabled{opacity:.5}pre{white-space:pre-wrap;font:inherit}
-</style></head><body>
-<h1>Mutuelle</h1>
-<label class="pdf">Choisir le ou les décomptes PDF<input id="pdf" type="file" accept="application/pdf" multiple></label>
-<button id="ok" hidden>Enregistrer</button>
-<label>Mois du bilan<input id="mois" type="month"></label>
-<button id="bilan">Voir le bilan</button>
-<pre id="texte" aria-live="polite"></pre>
-<p><a href="/">Retour à l'agent chef</a></p>
-<script>
-const $ = (id) => document.getElementById(id);
-let depot = null;
-const dire = (t) => { $("texte").textContent = String(t).replace(/\*\*/g, ""); };
-async function api(chemin, corps) {
-  const r = await fetch("/api/mutuelle/" + chemin, corps ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corps) } : {});
-  const j = await r.json();
-  if (!r.ok) throw new Error(j.error || "Erreur");
-  return j;
-}
-const lire = (f) => new Promise((ok, ko) => { const l = new FileReader(); l.onload = () => ok({ name: "decompte.pdf", mime: f.type, data: l.result.split(",")[1] }); l.onerror = ko; l.readAsDataURL(f); });
-async function essayer(f) { try { await f(); } catch (e) { dire(e.message); } }
-async function bilan(avant = "") { const b = await api("bilan?mois=" + encodeURIComponent($("mois").value)); dire(avant + b.resume); }
-$("pdf").onchange = () => essayer(async () => {
-  depot = null; $("ok").hidden = true; dire("Lecture…");
-  const r = await api("preparer", { fichiers: await Promise.all([...$("pdf").files].map(lire)) });
-  depot = r.depot; $("ok").hidden = !r.a_confirmer; dire(r.resume);
-});
-$("ok").onclick = () => essayer(async () => {
-  $("ok").hidden = true; dire("Enregistrement…");
-  const r = await api("deposer", { depot }); $("pdf").value = ""; $("mois").value = r.mois;
-  await bilan(r.resume + "\n\n");
-});
-$("bilan").onclick = () => essayer(() => bilan());
-</script></body></html>
-```
-
-Une requête est limitée à 15 Mo par `app.py`, soit environ 11 Mo de PDF déposés à la fois.
-
-## 3. serveur-agents et agent-dev
-
-- **serveur-agents** : rien à changer. La bibliothèque tourne dans le conteneur `agent-manager`, déjà joignable par
-  Tailscale (port 8443) et déjà suivi par l'agent devops ; ses données vont dans `donnees/agent-manager/mutuelle/`.
-- **agent-dev**, `depots.json` : le dépôt est déjà dans la liste, mais son `CLAUDE.md` n'y est pas encore protégé.
-  Remplacer l'entrée par :
+`depots.json` : ce dépôt y est déjà, mais son `CLAUDE.md` n'y est pas protégé (aucun `interdits`). Remplacer l'entrée par :
 
 ```json
   "agent-mutuelle": {
