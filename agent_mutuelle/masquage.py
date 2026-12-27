@@ -16,7 +16,8 @@ securite sociale secu ss ro rc br brss regime obligatoire complementaire mutuell
 general virement virements vire vires reglement reglements regle regles versement versements verse verses paiement
 paiements paye payes tiers payant tp professionnel destinataire autre autres organisme organismes decompte decomptes
 releve periode compte banque bancaire euros euro eur wtw notre votre a au aux de des du d le la les l et en par sur pour
-oui non x
+oui non x assurance maladie cpam caisse primaire ameli mensuel participation participations forfaitaire forfaitaires
+franchise franchises retenue retenues
 """.split())
 MASQUE = "[masqué]"
 _ANNEES_MAX = 3        # une date plus ancienne peut être une date de naissance

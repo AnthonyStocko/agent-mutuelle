@@ -17,7 +17,7 @@ from agent_mutuelle.erreurs import ErreurMutuelle
 # Réglages attendus, sans valeur : l'agent chef en tire son formulaire (carte « Configuration » > Agent mutuelle)
 SCHEMA_CONFIGURATION = {
     "agent": "mutuelle",
-    "description": "Réglages de l'agent mutuelle (décomptes WTW, bibliothèque exécutée dans l'agent chef). "
+    "description": "Réglages de l'agent mutuelle (décomptes WTW, relevés Ameli, bibliothèque exécutée dans l'agent chef). "
                    "Rien à saisir : la clé est créée au premier dépôt.",
     "champs": {
         "MUTUELLE_CLE": {
@@ -30,19 +30,22 @@ SCHEMA_CONFIGURATION = {
 }
 
 verrou = threading.RLock()     # partagé avec stockage.py : une seule écriture à la fois
-_memoire = {"valeurs": {}, "enregistrer": None, "analyser": None, "rapprocher": None, "cle_creee": ""}
+_memoire = {"valeurs": {}, "enregistrer": None, "analyser": None, "rapprocher": None, "depenses_sante": None,
+            "cle_creee": ""}
 
 
-def configurer(valeurs=None, enregistrer=None, analyser=None, rapprocher=None):
+def configurer(valeurs=None, enregistrer=None, analyser=None, rapprocher=None, depenses_sante=None):
     """Remplace la configuration en mémoire.
 
     valeurs : {NOM: valeur} tirées du coffre ; enregistrer(nom, valeur) y range la clé créée par l'agent ;
     analyser(consigne) -> JSON : modèle de langage, facultatif, qui ne reçoit qu'un texte masqué ;
-    rapprocher(demandes) -> réponses : recherche de l'agent comptable (voir rapprochement.py), facultatif."""
+    rapprocher(demandes) -> réponses : recherche de l'agent comptable (voir rapprochement.py), facultatif ;
+    depenses_sante(debut, fin) -> dépenses de santé vues sur les comptes, facultatif."""
     propres = {n: v for n, v in (valeurs or {}).items() if n in SCHEMA_CONFIGURATION["champs"] and isinstance(v, str)}
     with verrou:
         _memoire["valeurs"] = propres
-        for nom, fonction in (("enregistrer", enregistrer), ("analyser", analyser), ("rapprocher", rapprocher)):
+        for nom, fonction in (("enregistrer", enregistrer), ("analyser", analyser), ("rapprocher", rapprocher),
+                              ("depenses_sante", depenses_sante)):
             _memoire[nom] = fonction if callable(fonction) else None
     return {"resume": f"Configuration de l'agent mutuelle chargée : {len(propres)} réglage(s).",
             "reglages": sorted(propres)}
@@ -53,7 +56,7 @@ def lire(nom):
 
 
 def branchement(nom):
-    """Fonction fournie par l'agent chef (« analyser », « rapprocher »), ou None."""
+    """Fonction fournie par l'agent chef (« analyser », « rapprocher », « depenses_sante »), ou None."""
     return _memoire[nom]
 
 
